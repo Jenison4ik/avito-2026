@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data
+data/raw/
+data/processed/
+data/processed_512/
+
+# Models
+models/*
+!models/.gitkeep
+
+# Training artifacts
+outputs/checkpoints/
+outputs/predictions/
+
+# Logs
+*.log
+wandb/
+mlruns/
+
+# OS
+.DS_Store
