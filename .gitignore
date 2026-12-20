@@ -30,6 +30,8 @@ mlruns/
 
 # OS
 .DS_Store
+.agents/
+AGENTS.md
 outputs/hf_upload/
 
 # Local candidate strings, models and predictions
