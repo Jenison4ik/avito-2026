@@ -90,6 +90,7 @@ name = "avito-2026"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "accelerate" },
     { name = "catboost" },
     { name = "huggingface-hub" },
     { name = "ipykernel" },
@@ -99,6 +100,7 @@ dependencies = [
     { name = "nbformat" },
     { name = "numpy" },
     { name = "pandas" },
+    { name = "peft" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'AMD64' or sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },
     { name = "transformers" },
@@ -113,6 +115,7 @@ qwen = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate", specifier = "==1.16.0" },
     { name = "accelerate", marker = "extra == 'qwen'", specifier = "==1.16.0" },
     { name = "catboost", specifier = "==1.2.10" },
     { name = "huggingface-hub", specifier = "==2.7.0" },
@@ -123,6 +126,7 @@ requires-dist = [
     { name = "nbformat", specifier = "==5.11.1" },
     { name = "numpy", specifier = "==2.5.5" },
     { name = "pandas", specifier = "==3.1.2" },
+    { name = "peft", specifier = "==0.22.0" },
     { name = "peft", marker = "extra == 'qwen'", specifier = "==0.22.0" },
     { name = "psutil", marker = "extra == 'qwen'", specifier = "==7.2.2" },
     { name = "torch", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'", specifier = "==2.15.0" },

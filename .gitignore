@@ -15,6 +15,10 @@ data/processed_512/
 models/*
 !models/.gitkeep
 
+#Research
+experiments/
+notebooks_research/
+
 # Training artifacts
 outputs/checkpoints/
 outputs/predictions/
@@ -26,3 +30,23 @@ mlruns/
 
 # OS
 .DS_Store
+.agents/
+AGENTS.md
+outputs/hf_upload/
+
+# Local candidate strings, models and predictions
+outputs/stack32/
+
+# Local RuBERT predictions and candidate texts
+outputs/rubert36/
+
+# Local Services models and predictions
+outputs/services37/
+
+# Local judge inputs and answers
+outputs/judge38/
+
+# Local API predictions and answers
+outputs/judge39/
+
+upload_weights.py
