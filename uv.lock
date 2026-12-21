@@ -101,6 +101,8 @@ dependencies = [
     { name = "numpy" },
     { name = "pandas" },
     { name = "peft" },
+    { name = "psutil" },
+    { name = "rich" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'AMD64' or sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },
     { name = "transformers" },
@@ -110,7 +112,6 @@ dependencies = [
 qwen = [
     { name = "accelerate" },
     { name = "peft" },
-    { name = "psutil" },
 ]
 
 [package.metadata]
@@ -128,7 +129,8 @@ requires-dist = [
     { name = "pandas", specifier = "==3.1.2" },
     { name = "peft", specifier = "==0.22.0" },
     { name = "peft", marker = "extra == 'qwen'", specifier = "==0.22.0" },
-    { name = "psutil", marker = "extra == 'qwen'", specifier = "==7.2.2" },
+    { name = "psutil", specifier = "==7.2.2" },
+    { name = "rich", specifier = "==15.0.0" },
     { name = "torch", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'", specifier = "==2.15.0" },
     { name = "torch", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cu132" },
     { name = "transformers", specifier = "==5.27.1" },

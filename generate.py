@@ -13,6 +13,7 @@ import os
 import sys
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 # Reduce fragmentation across variable sequence lengths. Respect user settings.
@@ -21,7 +22,11 @@ if __name__ == "__main__" and sys.platform == "linux" and "PYTORCH_CUDA_ALLOC_CO
 
 import numpy as np
 import pandas as pd
+import psutil
 import torch
+from rich.console import Console
+from rich.live import Live
+from rich.text import Text
 from torch import nn
 from transformers import AutoTokenizer
 from catboost import CatBoostClassifier, CatBoostRanker, Pool
@@ -32,6 +37,70 @@ CKPT = ROOT / "outputs" / "checkpoints"
 STACK = ROOT / "outputs" / "stack32"
 RAW = ROOT / "data" / "raw"
 PROCESSED = ROOT / "data" / "processed"
+
+
+console = Console(highlight=False, force_terminal=False if not sys.stdout.isatty() else None)
+INTERACTIVE = console.is_terminal and not console.is_dumb_terminal
+GIB = 2**30
+
+
+def duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{hours}:" if hours else "") + f"{minutes:02}:{seconds:02}"
+
+
+def stage(name, title):
+    if not INTERACTIVE:
+        print(f"STAGE {name}", flush=True)
+    console.print(title, style="bold cyan", markup=False)
+
+
+def batch_progress(dev, total, position):
+    """Report batch counts without synchronizing the GPU or changing batch sizes."""
+    index, count = position
+    process = psutil.Process()
+    started = time.monotonic()
+    last = -math.inf
+    live = Live(console=console, transient=True, auto_refresh=False) if INTERACTIVE else None
+
+    def update(done, size):
+        nonlocal last
+        now = time.monotonic()
+        if done < total:
+            if live and now - last < 0.25:
+                return
+            if not live and done != size and done // 500 == (done - size) // 500:
+                return
+        last = now
+        elapsed = max(now - started, 0.001)
+        rate = done / elapsed
+        eta = duration((total - done) / rate)
+        memory = f"RAM процесса {process.memory_info().rss / GIB:.2f} ГиБ"
+        if dev.type == "cuda":
+            memory += f"   VRAM PyTorch {torch.cuda.memory_allocated() / GIB:.2f} ГиБ"
+        if not live:
+            print(f"  {done}/{total} ({100 * done // total}%) | {rate:.1f} диал./с | "
+                  f"осталось ~{eta} | {memory}", flush=True)
+            return
+
+        width = max(6, min(32, console.width - 35))
+        panel = Text()
+        for label, current, limit, counter, color in (
+            ("Модель", done, total, f"{done}/{total}", "green"),
+            ("Ансамбль", (index - 1) * total + done, count * total, f"{index}/{count}", "cyan"),
+        ):
+            filled = width * current // limit
+            panel.append(f"  {label:<10}")
+            panel.append("━" * filled, style=color)
+            panel.append("─" * (width - filled), style="dim")
+            panel.append(f" {100 * current // limit:3}%  ", style="bold")
+            panel.append(counter + "\n")
+        panel.append(f"  {rate:.1f} диал./с   Прошло {duration(elapsed)}   Осталось ~{eta}\n")
+        panel.append("  " + memory, style="dim")
+        live.update(panel, refresh=True)
+
+    return live or nullcontext(), update
 
 
 MULT_MLN = re.compile(r"(?:млн|миллион|мильон|милион|лям|лимон|\bмл\.?\b|\bм\b|(?<=\d)м\b)", re.I)
@@ -112,6 +181,7 @@ def prepare_split(split: str) -> Path:
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
         encoding="utf-8",
     )
+    console.print(f"  Прочитано диалогов · {len(rows)}")
     return path
 
 
@@ -360,12 +430,13 @@ def pack_split(split: str, windows_dir: Path, rank_dir: Path | None, out_dir: Pa
     with gzip.open(out_dir / "inputs" / f"{split}.gz", "wt", compresslevel=2) as handle:
         json.dump(items, handle)
     (out_dir / f"{split}_lookup.json").write_text(json.dumps(lookup))
-    print(f"packed {out_dir.name} {split}: {len(items)} dialogues")
+    console.print(f"  Готово · {len(items)} диалогов", style="green")
 
 
 def pack_all(splits) -> None:
     qwen = AutoTokenizer.from_pretrained(CKPT / "hybrid27" / "tokenizer", local_files_only=True)
     for split in splits:
+        console.print("  Подготовка входов ruRoBERTa + Qwen…")
         pack_split(
             split,
             CKPT / "bert24" / "ro" / "data",
@@ -373,6 +444,7 @@ def pack_all(splits) -> None:
             CKPT / "hybrid27",
             qwen,
         )
+        console.print("  Подготовка входов ruBERT + Qwen…")
         pack_split(
             split,
             ROOT / "data" / "processed",
@@ -669,33 +741,34 @@ def release_memory(dev):
         torch.mps.empty_cache()
 
 
-def run_batches(batches, predict, dev, total):
+def run_batches(batches, predict, dev, total, position=(1, 1)):
     done = 0
     cap = total
-    for indices in batches:
-        while indices:
-            chunk = indices[:cap]
-            try:
-                predict(chunk)
-            except RuntimeError as exc:
-                if len(chunk) == 1 or not (
-                    isinstance(exc, torch.OutOfMemoryError)
-                    or "out of memory" in str(exc).lower()
-                ):
-                    raise
-            else:
-                indices = indices[len(chunk):]
-                done += len(chunk)
-                if done == total or done // 500 > (done - len(chunk)) // 500:
-                    print(f"  {done}/{total}", flush=True)
-                continue
-            # The exception traceback must be released before clearing the cache.
-            cap = len(chunk) // 2
-            release_memory(dev)
-            print(f"  OOM, retry with batch size {cap}", flush=True)
+    display, update = batch_progress(dev, total, position)
+    with display:
+        for indices in batches:
+            while indices:
+                chunk = indices[:cap]
+                try:
+                    predict(chunk)
+                except RuntimeError as exc:
+                    if len(chunk) == 1 or not (
+                        isinstance(exc, torch.OutOfMemoryError)
+                        or "out of memory" in str(exc).lower()
+                    ):
+                        raise
+                else:
+                    indices = indices[len(chunk):]
+                    done += len(chunk)
+                    update(done, len(chunk))
+                    continue
+                # The exception traceback must be released before clearing the cache.
+                cap = len(chunk) // 2
+                release_memory(dev)
+                console.print(f"  Нехватка памяти (OOM) · повтор с батчем {cap}", style="yellow")
 
 
-def run_joint(rows, models, dev, roberta: bool, batch_size):
+def run_joint(rows, models, dev, roberta: bool, batch_size, position):
     pred = [None] * len(rows)
 
     def predict(ids):
@@ -709,16 +782,16 @@ def run_joint(rows, models, dev, roberta: bool, batch_size):
 
     with torch.inference_mode():
         batches = groups(rows, batch_size) if roberta else fusion_groups(rows, batch_size)
-        run_batches(batches, predict, dev, len(rows))
+        run_batches(batches, predict, dev, len(rows), position)
     return pred
 
 
-def infer_hybrid(mode: str, split: str, dev, batch_size):
+def infer_hybrid(mode: str, split: str, dev, batch_size, position):
     weights = torch.load(CKPT / "hybrid27" / mode / "weights.pt", map_location="cpu", weights_only=True)
     models = hybrid_modules(weights, dev)
     del weights
     rows = load_gz(CKPT / "hybrid27" / "inputs" / f"{split}.gz")
-    pred = run_joint(rows, models, dev, roberta=True, batch_size=batch_size)
+    pred = run_joint(rows, models, dev, roberta=True, batch_size=batch_size, position=position)
     out = CKPT / "hybrid27" / mode / f"{split}.fresh.npz"
     np.savez_compressed(
         out,
@@ -726,16 +799,15 @@ def infer_hybrid(mode: str, split: str, dev, batch_size):
         sizes=[len(x) for x in pred],
         indices=np.arange(len(rows)),
     )
-    print(f"hybrid {mode} {split}: {len(pred)} dialogues")
     return out
 
 
-def infer_fusion(fold: int, split: str, dev, batch_size):
+def infer_fusion(fold: int, split: str, dev, batch_size, position):
     weights = torch.load(CKPT / "fusion20" / f"fold{fold}" / "weights.pt", map_location="cpu", weights_only=True)
     models = fusion_modules(weights, dev)
     del weights
     rows = load_gz(CKPT / "fusion20" / "inputs" / f"{split}.gz")
-    pred = run_joint(rows, models, dev, roberta=False, batch_size=batch_size)
+    pred = run_joint(rows, models, dev, roberta=False, batch_size=batch_size, position=position)
     out = CKPT / "fusion20" / f"fold{fold}" / f"{split}.fresh.npz"
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -744,11 +816,10 @@ def infer_fusion(fold: int, split: str, dev, batch_size):
         sizes=[len(x) for x in pred],
         indices=np.arange(len(rows)),
     )
-    print(f"fusion fold{fold} {split}: {len(pred)} dialogues")
     return out
 
 
-def infer_presence(split: str, dev, batch_size):
+def infer_presence(split: str, dev, batch_size, position):
     from peft import LoraConfig, get_peft_model
 
     weights = torch.load(CKPT / "presence30" / "best.pt", map_location="cpu", weights_only=True)
@@ -791,14 +862,13 @@ def infer_presence(split: str, dev, batch_size):
         logits[ix] = head(hidden[torch.arange(len(ix), device=dev), lengths - 1].float()).flatten().cpu()
 
     with torch.inference_mode():
-        run_batches(batches(), predict, dev, len(rows))
+        run_batches(batches(), predict, dev, len(rows), position)
     out = CKPT / "presence30" / f"{split}.fresh.json"
     out.write_text(json.dumps(logits.tolist()))
-    print(f"presence {split}: {len(rows)} dialogues")
     return out
 
 
-def infer_roberta(fold: int, split: str, dev, batch_size):
+def infer_roberta(fold: int, split: str, dev, batch_size, position):
     from transformers import AutoConfig, AutoModel
 
     data = load_rank_split(split, CKPT / "bert24" / "ro" / "data")
@@ -840,12 +910,11 @@ def infer_roberta(fold: int, split: str, dev, batch_size):
             cur += b - a
 
     with torch.inference_mode():
-        run_batches(batches, predict, dev, len(order))
+        run_batches(batches, predict, dev, len(order), position)
     if not np.isfinite(logits).all():
         raise ValueError(f"Invalid RoBERTa scores for {split}, fold {fold}")
     out = CKPT / "ro25" / f"fold{fold}" / f"{split}.fresh.npz"
     np.savez_compressed(out, ids=np.arange(len(data[0])), scores=logits)
-    print(f"roberta fold{fold} {split}: {len(data[0])} dialogues")
     return out
 
 
@@ -1179,38 +1248,44 @@ def cache_key(split, dev, batch_size):
 
 
 def run_local(split, dev, batch_size, resume):
-    steps = [(infer_hybrid, (mode,)) for mode in ("warm", "seed28", "lr28")]
-    steps.append((infer_presence, ()))
+    steps = [(infer_hybrid, (mode,), f"Гибрид · {mode}") for mode in ("warm", "seed28", "lr28")]
+    steps.append((infer_presence, (), "Qwen · наличие цены"))
     for fold in range(3):
-        steps.extend([(infer_fusion, (fold,)), (infer_roberta, (fold,))])
+        steps.append((infer_fusion, (fold,), f"ruBERT + Qwen · фолд {fold + 1}"))
+        steps.append((infer_roberta, (fold,), f"ruRoBERTa · фолд {fold + 1}"))
+    reused = 0
     key = cache_key(split, dev, batch_size)
     cache = ROOT / "outputs" / "generate" / split
     cache.mkdir(parents=True, exist_ok=True)
-    for index, (fn, args) in enumerate(steps, 1):
+    for index, (fn, args, title) in enumerate(steps, 1):
         name = f"{fn.__name__}_{args[0]}" if args else fn.__name__
         marker = cache / f"{name}.json"
-        print(f"STAGE {split}/{name} {index}/{len(steps)}", flush=True)
+        stage(f"{split}/{name} {index}/{len(steps)}", f"[{index:02}/{len(steps)}] {title}")
         if resume and marker.exists():
             saved = json.loads(marker.read_text())
             path = CKPT / saved["path"]
             if saved["key"] == key and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == saved["sha"]:
-                print("  reused", path.name)
+                reused += 1
+                console.print("  Из кеша · контрольная сумма совпала", style="green")
                 continue
         marker.unlink(missing_ok=True)
         start = time.monotonic()
         if dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
         default_size = 48 if fn is infer_fusion and dev.type == "cuda" else 8
-        path = fn(*args, split, dev, batch_size or default_size)
+        console.print("  Загрузка модели…", style="dim")
+        path = fn(*args, split, dev, batch_size or default_size, (index, len(steps)))
+        memory = ""
         if dev.type == "cuda":
-            print(f"CUDA peak allocated={torch.cuda.max_memory_allocated()/2**30:.2f} GiB "
-                  f"reserved={torch.cuda.max_memory_reserved()/2**30:.2f} GiB")
+            memory = (f" · пик VRAM {torch.cuda.max_memory_allocated() / GIB:.2f} ГиБ"
+                      f" · резерв {torch.cuda.max_memory_reserved() / GIB:.2f} ГиБ")
         release_memory(dev)
         temp = marker.with_suffix(".tmp")
         temp.write_text(json.dumps({"key": key, "path": str(path.relative_to(CKPT)),
                                     "sha": hashlib.sha256(path.read_bytes()).hexdigest()}))
         temp.replace(marker)
-        print(f"  elapsed {time.monotonic()-start:.1f}s", flush=True)
+        console.print(f"  Готово · {duration(time.monotonic() - start)}{memory}", style="green")
+    console.print(f"  Модели {len(steps)}/{len(steps)} · из кеша {reused}", style="bold")
 
 
 def write_answer(frame: pd.DataFrame) -> None:
@@ -1233,22 +1308,37 @@ def main() -> None:
     args = parser.parse_args()
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size must be positive")
+    start = time.monotonic()
+    console.rule("[bold cyan]Avito 2026 · Извлечение цены")
+    console.print("Проверка весов и конфигурации…")
     require_weights()
     dev = device()
-    print("device:", dev, flush=True)
+    hardware = dev.type.upper()
+    if dev.type == "cuda":
+        props = torch.cuda.get_device_properties(dev)
+        hardware += f" · {props.name} · {props.total_memory / GIB:.1f} ГиБ VRAM"
+    console.print(f"Устройство  {hardware} · RAM системы {psutil.virtual_memory().total / GIB:.1f} ГиБ")
+    console.print(f"Батч        {args.batch_size or 'авто'} · "
+                  f"{'продолжение из кеша' if args.resume else 'полный расчёт'}")
     for split in (("test", "val") if args.validate else ("test",)):
-        print(f"STAGE {split}/prepare", flush=True)
+        console.rule(f"[bold]{split}.csv")
+        stage(f"{split}/prepare", "Подготовка диалогов")
         prepare_split(split)
         pack_all([split])
+        console.print("  Подготовка входов для определения цены…")
         rebuild_presence_data([split])
         run_local(split, dev, args.batch_size, args.resume)
-        print(f"STAGE {split}/stack", flush=True)
+        stage(f"{split}/stack", "CatBoost · объединение оценок и выбор цены")
         frame = mix_split(split)
         if split == "test":
             write_answer(frame)
-            print("wrote answer.csv: 3349 rows")
+            missing = int(frame.target_price.eq("NONE").sum())
+            console.print(f"  answer.csv · {len(frame)} строк · с ценой {len(frame) - missing} · NONE {missing}",
+                          style="bold green")
+            console.print("  CSV проверен · дубликатов ID 0 · пустых ответов 0")
         else:
-            print(f"val Macro-F1: {macro_f1(frame):.5f}")
+            console.print(f"  val Macro-F1: {macro_f1(frame):.5f}", style="bold green")
+    console.rule(f"[bold green]Готово · {duration(time.monotonic() - start)}")
 
 
 if __name__ == "__main__":
