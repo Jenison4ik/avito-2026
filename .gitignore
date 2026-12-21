@@ -50,3 +50,7 @@ outputs/judge38/
 outputs/judge39/
 
 upload_weights.py
+
+# Local inference cache
+outputs/generate/
+answer.csv.tmp

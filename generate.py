@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+import argparse
+import bisect
+import gc
 import gzip
+import hashlib
 import json
 import math
+import os
+import sys
 import re
+import time
 from pathlib import Path
+
+# Reduce fragmentation across variable sequence lengths. Respect user settings.
+if __name__ == "__main__" and sys.platform == "linux" and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+from transformers import AutoTokenizer
+from catboost import CatBoostClassifier, CatBoostRanker, Pool
 
 ROOT = Path(__file__).resolve().parent
 ANSWER = ROOT / "answer.csv"
@@ -20,16 +33,9 @@ STACK = ROOT / "outputs" / "stack32"
 RAW = ROOT / "data" / "raw"
 PROCESSED = ROOT / "data" / "processed"
 
-import math
-import re
-
-import pandas as pd
 
 MULT_MLN = re.compile(r"(?:млн|миллион|мильон|милион|лям|лимон|\bмл\.?\b|\bм\b|(?<=\d)м\b)", re.I)
 MULT_THS = re.compile(r"(?:тыс|тысяч|тыщ|т\.?\s*р|тр\b|(?<![^\W\d_])[кk]\b|\bт\.?\b|(?<=\d)т\b|штук|косар)", re.I)
-CURRENCY_RE = re.compile(r"(?:руб|р\.?\b|₽|тыс|т\.?\s*р|млн|лям|(?<![^\W\d_])[кk]\b)", re.I)
-OFFER_RE = re.compile(r"(?:заберу|готов|предлож|дам\b|максимум|край|отдадите|отдайте|за\s+$)", re.I)
-SELL_RE = re.compile(r"(?:продам|продаю|выкуп|конкурент|фирма|услуг|массаж|ремонт|прайс)", re.I)
 
 
 def parse_price_rub(text: str) -> float:
@@ -51,184 +57,6 @@ def parse_price_rub(text: str) -> float:
     if MULT_THS.search(s):
         return 1_000.0
     return math.nan
-
-
-def build_feature_table(records, ctx_map, is_test=False):
-    rows = []
-    for group_id, rec in enumerate(records):
-        chat_id = rec["chat_id"]
-        vertical = rec["vertical"]
-        target = rec.get("target", "")
-        context = ctx_map.get(chat_id, "")
-        ctx_len = max(len(context), 1)
-        buyer_turns = [m.start() for m in re.finditer(r"Покупатель: ", context)]
-        num_buyer_turns = max(len(buyer_turns), 1)
-
-        top_k = rec["top_k"]
-        none_prob = float(rec["none_prob"])
-
-        # Базовые статистики по кандидатам диалога
-        scores = [float(c["score"]) for c in top_k]
-        probs = [float(c["prob"]) for c in top_k]
-        max_score = scores[0] if scores else -10.0
-        second_score = scores[1] if len(scores) > 1 else -10.0
-        third_score = scores[2] if len(scores) > 2 else -10.0
-        num_pos0 = sum(s > 0.0 for s in scores)
-        num_neg1 = sum(s > -1.0 for s in scores)
-        num_neg2 = sum(s > -2.0 for s in scores)
-        all_p = probs + [none_prob]
-        entropy = -sum(p * math.log(max(p, 1e-12)) for p in all_p)
-
-        amounts = [parse_price_rub(c["text"]) for c in top_k]
-        valid_all = [a for a in amounts if not math.isnan(a)]
-        valid_pos0 = [a for a, s in zip(amounts, scores) if not math.isnan(a) and s > 0.0]
-        valid_neg1 = [a for a, s in zip(amounts, scores) if not math.isnan(a) and s > -1.0]
-        valid_neg2 = [a for a, s in zip(amounts, scores) if not math.isnan(a) and s > -2.0]
-
-        max_amt_all = max(valid_all) if valid_all else math.nan
-        max_amt_pos0 = max(valid_pos0) if valid_pos0 else math.nan
-        max_amt_neg1 = max(valid_neg1) if valid_neg1 else math.nan
-        max_amt_neg2 = max(valid_neg2) if valid_neg2 else math.nan
-        top1_amt = amounts[0] if amounts else math.nan
-        top1_text = top_k[0]["text"] if top_k else ""
-
-        # Уникальные суммы среди кандидатов со скором > -1
-        sorted_neg1 = sorted(set(valid_neg1), reverse=True)
-
-        # 1) Строка-кандидат для NONE
-        rows.append({
-            "group_id": group_id,
-            "chat_id": chat_id,
-            "vertical": vertical,
-            "fold": rec.get("fold", -1),
-            "cand_text": "NONE",
-            "target": target,
-            "label": 0 if is_test else int(target == "NONE"),
-            "is_none": 1,
-            "bert_score": 0.0,
-            "bert_prob": none_prob,
-            "bert_rank": -1,
-            "gap_to_best": 0.0 - max_score,
-            "gap_to_second": 0.0 - second_score,
-            "gap_to_third": 0.0 - third_score,
-            "max_span_score": max_score,
-            "second_span_score": second_score,
-            "top1_minus_top2": max_score - second_score,
-            "num_pos0": num_pos0,
-            "num_neg1": num_neg1,
-            "num_neg2": num_neg2,
-            "entropy": entropy,
-            "none_prob": none_prob,
-            "has_amount": 0,
-            "log_amount": -1.0,
-            "is_max_amt_all": 0,
-            "is_max_amt_pos0": 0,
-            "is_max_amt_neg1": 0,
-            "is_max_amt_neg2": 0,
-            "amt_rank_neg1": -1,
-            "ratio_to_top1_amt": -1.0,
-            "ratio_to_max_neg1": -1.0,
-            "diff_log_to_top1": 0.0,
-            "rel_char_pos": -1.0,
-            "rel_turn_pos": -1.0,
-            "is_last_buyer_turn": 0,
-            "num_buyer_turns": num_buyer_turns,
-            "ctx_len": ctx_len,
-            "span_len": 0,
-            "span_words": 0,
-            "has_digit": 0,
-            "ends_with_punct": 0,
-            "has_currency": 0,
-            "is_sub_of_top1": 0,
-            "contains_top1": 0,
-            "prev_has_offer": 0,
-            "prev_has_sell": 0,
-            "ctx_has_sell": int(bool(SELL_RE.search(context))),
-        })
-
-        # 2) Строки-кандидаты для top-15 спанов
-        for rank, c in enumerate(top_k):
-            text = c["text"]
-            score = float(c["score"])
-            prob = float(c["prob"])
-            start, end = int(c["start"]), int(c["end"])
-            amt = amounts[rank]
-            has_amt = int(not math.isnan(amt))
-
-            # Номер реплики покупателя
-            turn_idx = sum(1 for pos in buyer_turns if pos <= start) - 1
-            turn_idx = max(turn_idx, 0)
-            rel_turn = turn_idx / max(num_buyer_turns - 1, 1) if num_buyer_turns > 1 else 1.0
-            is_last_turn = int(turn_idx == num_buyer_turns - 1)
-
-            prev_ctx = context[max(0, start - 60):start]
-            if has_amt and not math.isnan(top1_amt) and top1_amt > 0:
-                ratio_top1 = min(amt / top1_amt, 100.0)
-                diff_log_top1 = math.log1p(amt) - math.log1p(top1_amt)
-            else:
-                ratio_top1 = -1.0
-                diff_log_top1 = 0.0
-
-            ratio_max_neg1 = min(amt / max_amt_neg1, 100.0) if (has_amt and not math.isnan(max_amt_neg1) and max_amt_neg1 > 0) else -1.0
-            amt_rank = sorted_neg1.index(amt) if (has_amt and amt in sorted_neg1) else -1
-
-            rows.append({
-                "group_id": group_id,
-                "chat_id": chat_id,
-                "vertical": vertical,
-                "fold": rec.get("fold", -1),
-                "cand_text": text,
-                "target": target,
-                "label": 0 if is_test else int(target != "NONE" and text == target),
-                "is_none": 0,
-                "bert_score": score,
-                "bert_prob": prob,
-                "bert_rank": rank,
-                "gap_to_best": score - max_score,
-                "gap_to_second": score - second_score,
-                "gap_to_third": score - third_score,
-                "max_span_score": max_score,
-                "second_span_score": second_score,
-                "top1_minus_top2": max_score - second_score,
-                "num_pos0": num_pos0,
-                "num_neg1": num_neg1,
-                "num_neg2": num_neg2,
-                "entropy": entropy,
-                "none_prob": none_prob,
-                "has_amount": has_amt,
-                "log_amount": math.log1p(amt) if has_amt else -1.0,
-                "is_max_amt_all": int(has_amt and not math.isnan(max_amt_all) and amt == max_amt_all),
-                "is_max_amt_pos0": int(has_amt and not math.isnan(max_amt_pos0) and amt == max_amt_pos0),
-                "is_max_amt_neg1": int(has_amt and not math.isnan(max_amt_neg1) and amt == max_amt_neg1),
-                "is_max_amt_neg2": int(has_amt and not math.isnan(max_amt_neg2) and amt == max_amt_neg2),
-                "amt_rank_neg1": amt_rank,
-                "ratio_to_top1_amt": ratio_top1,
-                "ratio_to_max_neg1": ratio_max_neg1,
-                "diff_log_to_top1": diff_log_top1,
-                "rel_char_pos": start / ctx_len,
-                "rel_turn_pos": rel_turn,
-                "is_last_buyer_turn": is_last_turn,
-                "num_buyer_turns": num_buyer_turns,
-                "ctx_len": ctx_len,
-                "span_len": len(text),
-                "span_words": len(text.split()),
-                "has_digit": int(any(ch.isdigit() for ch in text)),
-                "ends_with_punct": int(text[-1] in ".,!?;:)" if text else False),
-                "has_currency": int(bool(CURRENCY_RE.search(text))),
-                "is_sub_of_top1": int(rank > 0 and text in top1_text and text != top1_text),
-                "contains_top1": int(rank > 0 and top1_text in text and text != top1_text),
-                "prev_has_offer": int(bool(OFFER_RE.search(prev_ctx))),
-                "prev_has_sell": int(bool(SELL_RE.search(prev_ctx))),
-                "ctx_has_sell": int(bool(SELL_RE.search(context))),
-            })
-    return pd.DataFrame(rows)
-
-import json
-import re
-from pathlib import Path
-
-import pandas as pd
-
 
 
 def prepare_dialogue(chat_id, vertical, payload, target=None):
@@ -287,12 +115,6 @@ def prepare_split(split: str) -> Path:
     return path
 
 
-def prepare_all() -> None:
-    for split in ("train", "val", "test"):
-        if (RAW / f"{split}.csv").is_file():
-            prepare_split(split)
-            print(f"prepared data/processed/{split}.jsonl")
-
 VERTICALS = ("Goods", "Transport", "Realty", "Services")
 VERTICAL_TO_ID = {v: i for i, v in enumerate(VERTICALS)}
 HEAD_SIZE = 128
@@ -316,10 +138,13 @@ def prompt(tokenizer, row):
 
 
 def load_rank_split(split, data_dir):
-    import hashlib
-
-    content = (data_dir / f"{split}.jsonl").read_bytes()
-    examples = [json.loads(line) for line in content.split(b"\n") if line]
+    # The RoBERTa tables were hashed against anonymized rows at training time.
+    examples = read_jsonl(split)
+    content = "".join(
+        json.dumps(dict(chat_id=str(i), vertical=row["vertical"],
+                        target="NONE" if row.get("target", "NONE") == "NONE" else "PRICE")) + "\n"
+        for i, row in enumerate(examples)
+    ).encode()
     with np.load(data_dir / f"{split}.npz", allow_pickle=False) as archive:
         windows = {key: archive[key] for key in (*INPUT_KEYS, "example_index", "cls_index")}
     with np.load(data_dir / "span_ranking" / f"{split}.npz", allow_pickle=False) as archive:
@@ -406,6 +231,7 @@ class SpanRankerV2(nn.Module):
     def forward(self, inputs, cls_positions, window_verts, occurrences, span_count):
         outputs = self.encoder(**inputs, output_hidden_states=True)
         last4 = torch.stack(outputs.hidden_states[-4:], dim=0)
+        del outputs
         weights = torch.softmax(self.layer_weights, dim=0).view(4, 1, 1, 1)
         hidden = (last4 * weights).sum(dim=0)
         states = self.projection(hidden)
@@ -445,16 +271,6 @@ class SpanRankerV2(nn.Module):
             0, unique_span, scores, reduce="amax", include_self=True
         )
 
-import bisect
-import gzip
-import json
-import re
-from pathlib import Path
-
-import numpy as np
-from transformers import AutoTokenizer
-
-
 
 def encode(tokenizer, row):
     text = row["context"]
@@ -489,13 +305,10 @@ def encode(tokenizer, row):
     return encoded.input_ids, spans
 
 
-def pack_split(split: str, windows_dir: Path, rank_dir: Path, out_dir: Path, tokenizer):
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+def pack_split(split: str, windows_dir: Path, rank_dir: Path | None, out_dir: Path, tokenizer):
+    rows = read_jsonl(split)
     windows = dict(np.load(windows_dir / f"{split}.npz"))
-    ranking = dict(np.load(rank_dir / f"{split}.npz"))
+    ranking = dict(np.load(rank_dir / f"{split}.npz")) if rank_dir else None
     bounds = np.r_[0, np.bincount(windows["example_index"]).cumsum()]
     items = []
     lookup = []
@@ -504,16 +317,34 @@ def pack_split(split: str, windows_dir: Path, rank_dir: Path, out_dir: Path, tok
         win = []
         mapping = {}
         first, last = bounds[index : index + 2]
+        # RuBERT uses segment IDs and character offsets. RoBERTa was trained
+        # with exact span matches from its own ranking tables.
+        positions = {}
         for j in range(first, last):
             size = int(windows["attention_mask"][j].sum())
-            win.append([windows["input_ids"][j, :size].tolist(), int(size)])
-        off = ranking["span_offsets"][index]
-        a, b = ranking["occurrence_offsets"][index : index + 2]
-        for w, i, j, k in ranking["occurrences"][a:b].tolist():
-            mapping.setdefault(tuple(ranking["char_positions"][off + k]), (int(w - first), i, j))
+            boundary = size
+            if ranking is None:
+                boundary = int(windows["token_type_ids"][j, :size].argmax())
+                for token, (a, b) in enumerate(windows["offset_mapping"][j, :size].tolist()):
+                    if a >= 0:
+                        for pos in range(a, b):
+                            positions.setdefault(pos, []).append((len(win), token))
+            win.append([windows["input_ids"][j, :size].tolist(), boundary])
+        if ranking is not None:
+            off = ranking["span_offsets"][index]
+            a, b = ranking["occurrence_offsets"][index : index + 2]
+            for w, i, j, k in ranking["occurrences"][a:b].tolist():
+                mapping.setdefault(tuple(ranking["char_positions"][off + k]), (int(w - first), i, j))
         coords = []
         for left, right, u, v, x, y in spans:
-            match = mapping.get((u, v), (-1, 0, 0))
+            if ranking is None:
+                match = next(
+                    ((w, a, b) for w, a in positions.get(u, ())
+                     for other, b in positions.get(v - 1, ()) if w == other),
+                    (-1, 0, 0),
+                )
+            else:
+                match = mapping.get((u, v), (-1, 0, 0))
             coords.append([left, right, x, y, *match])
         items.append(
             [
@@ -532,9 +363,9 @@ def pack_split(split: str, windows_dir: Path, rank_dir: Path, out_dir: Path, tok
     print(f"packed {out_dir.name} {split}: {len(items)} dialogues")
 
 
-def pack_all() -> None:
+def pack_all(splits) -> None:
     qwen = AutoTokenizer.from_pretrained(CKPT / "hybrid27" / "tokenizer", local_files_only=True)
-    for split in ("val", "test"):
+    for split in splits:
         pack_split(
             split,
             CKPT / "bert24" / "ro" / "data",
@@ -545,19 +376,10 @@ def pack_all() -> None:
         pack_split(
             split,
             ROOT / "data" / "processed",
-            ROOT / "data" / "processed" / "span_ranking",
+            None,
             CKPT / "fusion20",
             qwen,
         )
-
-import gzip
-import json
-from pathlib import Path
-
-import numpy as np
-import torch
-from torch import nn
-
 
 
 def device():
@@ -578,18 +400,34 @@ def load_gz(path: Path):
         return json.load(handle)
 
 
-def groups(rows, limit=12288, max_batch=48):
+def groups(rows, max_batch, limit=4096):
     order = sorted(range(len(rows)), key=lambda i: len(rows[i][0]))
     i = 0
     while i < len(order):
         n = max(1, min(max_batch, limit // max(1, len(rows[order[i]][0]))))
-        while n > 1 and n * max(len(rows[j][1]) for j in order[i : i + n]) > 110000:
+        while n > 1 and (
+            n * len(rows[order[min(i + n, len(order)) - 1]][0]) > limit
+            or n * max(len(rows[j][1]) for j in order[i : i + n]) > 32000
+        ):
             n = max(1, n // 2)
         yield order[i : i + n]
         i += n
 
 
-def qwen_base():
+def fusion_groups(rows, batch_size):
+    # BF16 scores depend on batch shape. Preserve the training-time schedule
+    # before splitting into smaller batches when a memory cap is requested.
+    order = sorted(range(len(rows)), key=lambda i: len(rows[i][0]))
+    i = 0
+    while i < len(order):
+        n = max(1, min(48, 12288 // max(1, len(rows[order[i]][0]))))
+        block = order[i:i+n]
+        for j in range(0, len(block), batch_size):
+            yield block[j:j+batch_size]
+        i += n
+
+
+def qwen_base(dev):
     from transformers import Qwen3_5ForCausalLM
 
     path = ROOT / "models" / "Qwen3.5-4B"
@@ -599,6 +437,7 @@ def qwen_base():
         path,
         local_files_only=True,
         use_kernels=False,
+        device_map="cuda" if dev.type == "cuda" else None,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
     )
@@ -614,7 +453,7 @@ def hybrid_modules(weights, dev):
     from peft import PeftModel
     from transformers import RobertaConfig, RobertaModel
 
-    base = qwen_base()
+    base = qwen_base(dev)
     net = PeftModel.from_pretrained(base, CKPT / "init19", is_trainable=False)
     apply_adapter(net, weights["adapter"])
     hidden = base.config.hidden_size
@@ -674,7 +513,7 @@ def fusion_modules(weights, dev):
     from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
     from transformers import BertConfig, BertModel
 
-    base = qwen_base()
+    base = qwen_base(dev)
     net = get_peft_model(
         base,
         LoraConfig(
@@ -770,6 +609,7 @@ def score_joint(batch, models, dev, roberta: bool):
         + 0.15 * (head.width(b - a) + head.left(x.clamp(0, 15)) + head.right(y.clamp(0, 15)))
     )
     qwen = head.score(z).squeeze(-1) - head.none(query)
+    del hidden, left, right, query
     flat = [item for win in windows for item in win]
     width = max(len(t) for t, _ in flat)
     pos = torch.arange(width, device=dev)[None, :]
@@ -786,6 +626,7 @@ def score_joint(batch, models, dev, roberta: bool):
     mixed = bh.projection(
         sum(weight * t.float() for weight, t in zip(bh.layer_weights.softmax(0), states[-4:]))
     )
+    del states
     window_index = w.clamp_min(0) + (
         tensor(list(map(len, windows))).cumsum(0) - tensor(list(map(len, windows)))
     )[:, None]
@@ -809,48 +650,75 @@ def score_joint(batch, models, dev, roberta: bool):
     pair = torch.cat([ub, uq], -1)
     gate = fusion.gate(pair).sigmoid()
     alpha = fusion.mix(pair).sigmoid().squeeze(-1)
-    if roberta:
-        avg = alpha * bert_score + (1 - alpha) * qwen
-        combined = avg + fusion.score(gate * ub + (1 - gate) * uq).squeeze(-1)
-        extra = alpha
-    else:
-        avg = alpha * bert_score + (1 - alpha) * qwen
-        combined = avg + fusion.score(gate * ub + (1 - gate) * uq).squeeze(-1)
-        extra = (bert_score + qwen) * 0.5 + fusion.cat(pair).squeeze(-1)
+    avg = alpha * bert_score + (1 - alpha) * qwen
+    combined = avg + fusion.score(gate * ub + (1 - gate) * uq).squeeze(-1)
     result = dict(
         gate=pack(torch.where(w >= 0, combined, qwen)),
         bert=pack(bert_score, valid & (w >= 0)),
         qwen=pack(qwen),
-        alpha=extra,
+        alpha=alpha,
     )
     return result
 
 
-def run_joint(rows, models, dev, roberta: bool):
+def release_memory(dev):
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "mps":
+        torch.mps.empty_cache()
+
+
+def run_batches(batches, predict, dev, total):
+    done = 0
+    cap = total
+    for indices in batches:
+        while indices:
+            chunk = indices[:cap]
+            try:
+                predict(chunk)
+            except RuntimeError as exc:
+                if len(chunk) == 1 or not (
+                    isinstance(exc, torch.OutOfMemoryError)
+                    or "out of memory" in str(exc).lower()
+                ):
+                    raise
+            else:
+                indices = indices[len(chunk):]
+                done += len(chunk)
+                if done == total or done // 500 > (done - len(chunk)) // 500:
+                    print(f"  {done}/{total}", flush=True)
+                continue
+            # The exception traceback must be released before clearing the cache.
+            cap = len(chunk) // 2
+            release_memory(dev)
+            print(f"  OOM, retry with batch size {cap}", flush=True)
+
+
+def run_joint(rows, models, dev, roberta: bool, batch_size):
     pred = [None] * len(rows)
+
+    def predict(ids):
+        result = score_joint([rows[i] for i in ids], models, dev, roberta)
+        stacked = torch.stack(
+            [result["gate"][:, 1:], result["bert"][:, 1:], result["qwen"][:, 1:], result["alpha"]],
+            -1,
+        ).float().cpu().numpy()
+        for j, i in enumerate(ids):
+            pred[i] = stacked[j, : len(rows[i][1])].copy()
+
     with torch.inference_mode():
-        for ids in groups(rows):
-            result = score_joint([rows[i] for i in ids], models, dev, roberta)
-            stacked = (
-                torch.stack(
-                    [result["gate"][:, 1:], result["bert"][:, 1:], result["qwen"][:, 1:], result["alpha"]],
-                    -1,
-                )
-                .float()
-                .cpu()
-                .numpy()
-            )
-            for j, i in enumerate(ids):
-                pred[i] = stacked[j, : len(rows[i][1])].copy()
+        batches = groups(rows, batch_size) if roberta else fusion_groups(rows, batch_size)
+        run_batches(batches, predict, dev, len(rows))
     return pred
 
 
-def infer_hybrid(mode: str, split: str, dev=None):
-    dev = device() if dev is None else dev
+def infer_hybrid(mode: str, split: str, dev, batch_size):
     weights = torch.load(CKPT / "hybrid27" / mode / "weights.pt", map_location="cpu", weights_only=True)
     models = hybrid_modules(weights, dev)
+    del weights
     rows = load_gz(CKPT / "hybrid27" / "inputs" / f"{split}.gz")
-    pred = run_joint(rows, models, dev, roberta=True)
+    pred = run_joint(rows, models, dev, roberta=True, batch_size=batch_size)
     out = CKPT / "hybrid27" / mode / f"{split}.fresh.npz"
     np.savez_compressed(
         out,
@@ -862,12 +730,12 @@ def infer_hybrid(mode: str, split: str, dev=None):
     return out
 
 
-def infer_fusion(fold: int, split: str, dev=None):
-    dev = device() if dev is None else dev
+def infer_fusion(fold: int, split: str, dev, batch_size):
     weights = torch.load(CKPT / "fusion20" / f"fold{fold}" / "weights.pt", map_location="cpu", weights_only=True)
     models = fusion_modules(weights, dev)
+    del weights
     rows = load_gz(CKPT / "fusion20" / "inputs" / f"{split}.gz")
-    pred = run_joint(rows, models, dev, roberta=False)
+    pred = run_joint(rows, models, dev, roberta=False, batch_size=batch_size)
     out = CKPT / "fusion20" / f"fold{fold}" / f"{split}.fresh.npz"
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -880,12 +748,11 @@ def infer_fusion(fold: int, split: str, dev=None):
     return out
 
 
-def infer_presence(split: str, dev=None):
+def infer_presence(split: str, dev, batch_size):
     from peft import LoraConfig, get_peft_model
 
-    dev = device() if dev is None else dev
     weights = torch.load(CKPT / "presence30" / "best.pt", map_location="cpu", weights_only=True)
-    base = qwen_base()
+    base = qwen_base(dev)
     net = get_peft_model(
         base,
         LoraConfig(
@@ -903,81 +770,83 @@ def infer_presence(split: str, dev=None):
     head.load_state_dict(weights["head"])
     net.to(dev).eval()
     head.to(dev).eval()
-    data = json.loads(gzip.decompress((CKPT / "presence30" / "data.gz").read_bytes()))
-    rows = data[split]
+    del weights
+    rows = load_gz(CKPT / "presence30" / "data.gz")[split]
     logits = torch.zeros(len(rows))
     order = sorted(range(len(rows)), key=lambda i: len(rows[i][0]), reverse=True)
+    def batches():
+        i = 0
+        while i < len(order):
+            n = max(1, min(batch_size, 3072 // max(1, len(rows[order[i]][0]))))
+            yield order[i:i+n]
+            i += n
+
+    def predict(ix):
+        xs = [rows[i][0] for i in ix]
+        width = max(map(len, xs))
+        lengths = torch.tensor(list(map(len, xs)), device=dev)
+        mask = torch.arange(width, device=dev)[None, :] < lengths[:, None]
+        ids = torch.tensor([x + [0] * (width - len(x)) for x in xs], device=dev)
+        hidden = base.model(input_ids=ids, attention_mask=mask.long(), use_cache=False).last_hidden_state
+        logits[ix] = head(hidden[torch.arange(len(ix), device=dev), lengths - 1].float()).flatten().cpu()
+
     with torch.inference_mode():
-        while order:
-            n = max(1, min(8 if dev.type != "cuda" else 32, 3072 // max(1, len(rows[order[0]][0]))))
-            ix = order[:n]
-            order = order[n:]
-            xs = [rows[i][0] for i in ix]
-            width = max(map(len, xs))
-            lengths = torch.tensor(list(map(len, xs)), device=dev)
-            mask = torch.arange(width, device=dev)[None, :] < lengths[:, None]
-            ids = torch.tensor([x + [0] * (width - len(x)) for x in xs], device=dev)
-            hidden = base.model(input_ids=ids, attention_mask=mask.long(), use_cache=False).last_hidden_state
-            logits[ix] = head(hidden[torch.arange(len(ix), device=dev), lengths - 1].float()).flatten().cpu()
+        run_batches(batches(), predict, dev, len(rows))
     out = CKPT / "presence30" / f"{split}.fresh.json"
     out.write_text(json.dumps(logits.tolist()))
     print(f"presence {split}: {len(rows)} dialogues")
     return out
 
 
-def infer_roberta(fold: int, split: str, dev=None):
-    from functools import partial
+def infer_roberta(fold: int, split: str, dev, batch_size):
+    from transformers import AutoConfig, AutoModel
 
-    from torch.utils.data import DataLoader
-    from transformers import AutoModel
-
-    dev = device() if dev is None else dev
     data = load_rank_split(split, CKPT / "bert24" / "ro" / "data")
     net = SpanRankerV2(
-        AutoModel.from_pretrained(
-            CKPT / "bert24" / "ro", local_files_only=True, add_pooling_layer=False
+        AutoModel.from_config(
+            AutoConfig.from_pretrained(CKPT / "bert24" / "ro", local_files_only=True),
+            add_pooling_layer=False,
         )
     )
     state = torch.load(CKPT / "ro25" / f"fold{fold}" / "epoch2.pt", map_location="cpu", weights_only=True)
     net.load_state_dict(state)
+    del state
+    net.encoder.embeddings.padding_idx = 0
+    net.encoder.embeddings.word_embeddings.padding_idx = 0
     net.to(dev).eval()
-    idx = list(range(len(data[0])))
-    loader = DataLoader(
-        sorted(idx, key=lambda i: rank_length(data, i)),
-        batch_size=4 if dev.type != "cuda" else 12,
-        collate_fn=partial(collate_dialogues, dataset=data),
-    )
+    order = sorted(range(len(data[0])), key=lambda i: rank_length(data, i))
+    size = min(batch_size, 12 if dev.type == "cuda" else 4)
+    batches = (order[i:i+size] for i in range(0, len(order), size))
     offsets = data[2]["span_offsets"]
     logits = np.full(offsets[-1], np.nan, dtype="f4")
-    with torch.inference_mode():
-        for batch in loader:
-            inputs, cls, window_verts, _, occurrences, _, _, _, indices = batch
-            inputs = {k: v.to(dev) for k, v in inputs.items()}
+
+    def predict(indices):
+        batch = collate_dialogues(indices, data)
+        inputs, cls, window_verts, _, occurrences, span_groups, _, _, _ = batch
+        inputs = {k: v.to(dev) for k, v in inputs.items()}
+        with torch.autocast(dev.type, dtype=torch.bfloat16,
+                            enabled=dev.type == "cuda" and torch.cuda.is_bf16_supported()):
             scores = net(
                 inputs,
                 cls.to(dev),
                 window_verts.to(dev),
                 occurrences.to(dev),
-                int(occurrences.shape[0]),
+                len(span_groups),
             ).cpu().numpy()
-            cur = 0
-            for i in indices:
-                a, b = offsets[i : i + 2]
-                logits[a:b] = scores[cur : cur + b - a]
-                cur += b - a
+        cur = 0
+        for i in indices:
+            a, b = offsets[i : i + 2]
+            logits[a:b] = scores[cur : cur + b - a]
+            cur += b - a
+
+    with torch.inference_mode():
+        run_batches(batches, predict, dev, len(order))
+    if not np.isfinite(logits).all():
+        raise ValueError(f"Invalid RoBERTa scores for {split}, fold {fold}")
     out = CKPT / "ro25" / f"fold{fold}" / f"{split}.fresh.npz"
     np.savez_compressed(out, ids=np.arange(len(data[0])), scores=logits)
     print(f"roberta fold{fold} {split}: {len(data[0])} dialogues")
     return out
-
-import json
-import re
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
-from catboost import CatBoostClassifier, CatBoostRanker, Pool
-
 
 
 def fold_scores(folder: Path, split: str):
@@ -990,15 +859,17 @@ def fold_scores(folder: Path, split: str):
         sizes = data["sizes"] if sizes is None else sizes
         if not np.array_equal(data["sizes"], sizes):
             raise SystemExit(f"Mismatched candidate counts in {path}")
-    scores = np.mean([a["scores"] for a in arrays], axis=0)
+    scores = None
+    for data in arrays:
+        part = data["scores"]
+        part[:, 1] = np.maximum(part[:, 1], -50)
+        scores = part / 3 if scores is None else scores + part / 3
+        data.close()
     return scores, sizes
 
 
 def build_fusion_json(split: str) -> list[dict]:
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+    rows = read_jsonl(split)
     scores, sizes = fold_scores(CKPT / "fusion20", split)
     lookup = json.loads((CKPT / "fusion20" / f"{split}_lookup.json").read_text())
     packed = []
@@ -1021,11 +892,7 @@ def build_fusion_json(split: str) -> list[dict]:
     return packed
 
 
-def build_roberta_table(split: str) -> pd.DataFrame:
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+def roberta_candidates(split, rows):
     ranking = np.load(CKPT / "bert24" / "ro" / "data" / "span_ranking" / f"{split}.npz")
     offsets = ranking["span_offsets"]
     chars = ranking["char_positions"]
@@ -1033,45 +900,20 @@ def build_roberta_table(split: str) -> pd.DataFrame:
         [np.load(CKPT / "ro25" / f"fold{k}" / f"{split}.fresh.npz")["scores"] for k in range(3)],
         axis=0,
     )
-    records = []
     for i, row in enumerate(rows):
         a, b = offsets[i : i + 2]
-        part = scores[a:b].astype(float)
-        scale = np.logaddexp.reduce(part, initial=0.0)
-        top = []
+        part = scores[a:b]
+        candidates = {"NONE": 0.0}
         for j in np.argsort(-part, kind="stable")[:15]:
             left, right = chars[a + j]
-            top.append(
-                dict(
-                    text=row["context"][left:right],
-                    start=int(left),
-                    end=int(right),
-                    score=float(part[j]),
-                    prob=float(np.exp(part[j] - scale)),
-                )
-            )
-        records.append(
-            dict(
-                chat_id=row["chat_id"],
-                vertical=row["vertical"],
-                target=row.get("target", ""),
-                fold=-1,
-                top_k=top,
-                none_prob=float(np.exp(-scale)),
-            )
-        )
-    return build_feature_table(records, {r["chat_id"]: r["context"] for r in rows}, is_test=split == "test")
+            candidates.setdefault(row["context"][left:right], float(part[j]))
+        yield candidates
 
 
 def build_features(split: str):
     parse = parse_price_rub
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+    rows = read_jsonl(split)
     fusion = build_fusion_json(split)
-    table = build_roberta_table(split)
-    offsets = np.r_[0, np.bincount(table.group_id).cumsum()]
     patterns = [
         re.compile(x, re.IGNORECASE)
         for x in [
@@ -1085,11 +927,7 @@ def build_features(split: str):
         ]
     ]
     records, options = [], []
-    strings, bert_scores = table.cand_text.to_numpy(), table.bert_score.to_numpy()
-    for i, (row, item) in enumerate(zip(rows, fusion, strict=True)):
-        ro = {}
-        for text, score in zip(strings[offsets[i] : offsets[i + 1]], bert_scores[offsets[i] : offsets[i + 1]]):
-            ro.setdefault(text, float(score))
+    for i, (row, item, ro) in enumerate(zip(rows, fusion, roberta_candidates(split, rows), strict=True)):
         opts = list(dict.fromkeys(item["options"] + list(ro)[:6]))
         options.append(opts)
         raw = np.array(item["s"])
@@ -1193,20 +1031,14 @@ def score_stack(features: np.ndarray) -> np.ndarray:
 
 def presence_prob(split: str, chat_ids) -> np.ndarray:
     logits = np.array(json.loads((CKPT / "presence30" / f"{split}.fresh.json").read_text()))
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+    rows = read_jsonl(split)
     by_id = {row["chat_id"]: 1 / (1 + np.exp(-logit)) for row, logit in zip(rows, logits, strict=True)}
     return np.array([by_id[cid] for cid in chat_ids])
 
 
 def mix_split(split: str) -> pd.DataFrame:
     raw = pd.read_csv(ROOT / "data" / "raw" / f"{split}.csv", dtype=str, keep_default_na=False)
-    rows = [
-        json.loads(line)
-        for line in (ROOT / "data" / "processed" / f"{split}.jsonl").read_bytes().splitlines()
-    ]
+    rows = read_jsonl(split)
     features, options = build_features(split)
     stack = score_stack(features)
     offsets = np.r_[0, np.cumsum(list(map(len, options)))]
@@ -1216,21 +1048,32 @@ def mix_split(split: str) -> pd.DataFrame:
         for name in ("warm", "seed28", "lr28")
     ]
     sizes = hybrids[0]["sizes"]
+    if any(not np.array_equal(sizes, h["sizes"]) for h in hybrids[1:]):
+        raise ValueError("Mismatched hybrid candidate counts")
     hybrid_scores = np.stack([h["scores"][:, 0] for h in hybrids], axis=1).astype(float)
     presence = presence_prob(split, raw.chat_id)
     pred = []
     cursor = 0
-    feature_cursor = 0
     for i, (row, (chat_id, bounds), n, opts) in enumerate(
         zip(rows, lookup, sizes, options, strict=True)
     ):
         if chat_id != raw.chat_id.iat[i]:
             raise SystemExit(f"Row order mismatch for {chat_id}")
-        pool = list(dict.fromkeys(opts))
+        # Include the individual hybrid winners even if absent from the stack.
+        block = hybrid_scores[cursor : cursor + n]
+        if len(bounds) != n or len(block) != n:
+            raise ValueError(f"Hybrid lookup mismatch for {chat_id}")
+        pool = list(opts)
+        for column in (2, 1, 0):
+            if n and block[:, column].max() > 0:
+                u, v = bounds[block[:, column].argmax()]
+                text = row["context"][u:v]
+                if text not in pool:
+                    pool.append(text)
         hybrid = np.full((len(pool), 3), -np.inf)
         hybrid[0] = 0
         ids = {text: j for j, text in enumerate(pool)}
-        for (u, v), values in zip(bounds, hybrid_scores[cursor : cursor + n]):
+        for (u, v), values in zip(bounds, block, strict=True):
             text = row["context"][u:v]
             if text in ids:
                 hybrid[ids[text]] = np.maximum(hybrid[ids[text]], values)
@@ -1239,7 +1082,6 @@ def mix_split(split: str) -> pd.DataFrame:
         median = np.median(hybrid, axis=1)
         start, end = offsets[i : i + 2]
         stack_map = dict(zip(opts, stack[start:end]))
-        feature_cursor = end
         values = []
         for text, med in zip(pool, median):
             values.append(med + stack_map.get(text, -10))
@@ -1263,6 +1105,7 @@ def macro_f1(frame: pd.DataFrame) -> float:
         scores.append(0.0 if denom == 0 else 2 * correct.sum() / denom)
     return float(np.mean(scores))
 
+
 def require_weights() -> None:
     needed = [
         ROOT / "models" / "Qwen3.5-4B" / "config.json",
@@ -1282,8 +1125,7 @@ def require_weights() -> None:
         raise SystemExit("Missing files: " + ", ".join(missing))
 
 
-def rebuild_presence_data() -> None:
-    from transformers import AutoTokenizer
+def rebuild_presence_data(splits) -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(CKPT / "hybrid27" / "tokenizer", local_files_only=True)
     instruction = (
@@ -1293,7 +1135,7 @@ def rebuild_presence_data() -> None:
         "Учитывай фактические роли сторон. Ответь 1 или 0."
     )
     data = {}
-    for split in ("train", "val", "test"):
+    for split in splits:
         path = PROCESSED / f"{split}.jsonl"
         if not path.is_file():
             continue
@@ -1321,39 +1163,92 @@ def rebuild_presence_data() -> None:
         handle.write(json.dumps(data).encode())
 
 
-def run_local(split: str) -> None:
-    for mode in ("warm", "seed28", "lr28"):
-        infer_hybrid(mode, split)
-    infer_presence(split)
+def cache_key(split, dev, batch_size):
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(f"{dev}:{batch_size}:{torch.__version__}".encode())
+    digest.update((RAW / f"{split}.csv").read_bytes())
+    for root in (CKPT, ROOT / "models", PROCESSED, STACK):
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or ".fresh." in path.name or path.name.endswith("_lookup.json"):
+                continue
+            if path.suffix not in {".npz", ".bin", ".pt", ".safetensors", ".json", ".txt"}:
+                continue
+            stat = path.stat()
+            digest.update(f"{path.relative_to(ROOT)}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
+def run_local(split, dev, batch_size, resume):
+    steps = [(infer_hybrid, (mode,)) for mode in ("warm", "seed28", "lr28")]
+    steps.append((infer_presence, ()))
     for fold in range(3):
-        infer_fusion(fold, split)
-        infer_roberta(fold, split)
+        steps.extend([(infer_fusion, (fold,)), (infer_roberta, (fold,))])
+    key = cache_key(split, dev, batch_size)
+    cache = ROOT / "outputs" / "generate" / split
+    cache.mkdir(parents=True, exist_ok=True)
+    for index, (fn, args) in enumerate(steps, 1):
+        name = f"{fn.__name__}_{args[0]}" if args else fn.__name__
+        marker = cache / f"{name}.json"
+        print(f"STAGE {split}/{name} {index}/{len(steps)}", flush=True)
+        if resume and marker.exists():
+            saved = json.loads(marker.read_text())
+            path = CKPT / saved["path"]
+            if saved["key"] == key and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == saved["sha"]:
+                print("  reused", path.name)
+                continue
+        marker.unlink(missing_ok=True)
+        start = time.monotonic()
+        if dev.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        default_size = 48 if fn is infer_fusion and dev.type == "cuda" else 8
+        path = fn(*args, split, dev, batch_size or default_size)
+        if dev.type == "cuda":
+            print(f"CUDA peak allocated={torch.cuda.max_memory_allocated()/2**30:.2f} GiB "
+                  f"reserved={torch.cuda.max_memory_reserved()/2**30:.2f} GiB")
+        release_memory(dev)
+        temp = marker.with_suffix(".tmp")
+        temp.write_text(json.dumps({"key": key, "path": str(path.relative_to(CKPT)),
+                                    "sha": hashlib.sha256(path.read_bytes()).hexdigest()}))
+        temp.replace(marker)
+        print(f"  elapsed {time.monotonic()-start:.1f}s", flush=True)
 
 
 def write_answer(frame: pd.DataFrame) -> None:
     answer = frame[["chat_id", "target_price"]]
     if len(answer) != 3349 or answer.chat_id.duplicated().any() or answer.target_price.eq("").any():
         raise SystemExit("Generated answer failed format checks")
-    ANSWER.write_bytes(answer.to_csv(index=False, lineterminator="\n").encode())
-    checked = pd.read_csv(ANSWER, dtype=str, keep_default_na=False)
-    if list(checked.columns) != ["chat_id", "target_price"] or len(checked) != 3349:
+    temp = ANSWER.with_suffix(".csv.tmp")
+    temp.write_bytes(answer.to_csv(index=False, lineterminator="\n").encode())
+    checked = pd.read_csv(temp, dtype=str, keep_default_na=False)
+    if not checked.equals(answer.reset_index(drop=True)):
         raise SystemExit("answer.csv failed validation after writing")
+    temp.replace(ANSWER)
 
 
 def main() -> None:
-    prepare_all()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validate", action="store_true", help="Also compute validation Macro-F1")
+    parser.add_argument("--resume", action="store_true", help="Reuse completed model predictions")
+    parser.add_argument("--batch-size", type=int, help="Override the per-model batch size limit")
+    args = parser.parse_args()
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size must be positive")
     require_weights()
-    pack_all()
-    rebuild_presence_data()
-    print("device:", device())
-    for split in ("val", "test"):
-        if (RAW / f"{split}.csv").is_file():
-            print(f"running models on {split}")
-            run_local(split)
-    if (RAW / "val.csv").is_file():
-        print(f"val Macro-F1: {macro_f1(mix_split('val')):.5f}")
-    write_answer(mix_split("test"))
-    print("wrote answer.csv: 3349 rows")
+    dev = device()
+    print("device:", dev, flush=True)
+    for split in (("test", "val") if args.validate else ("test",)):
+        print(f"STAGE {split}/prepare", flush=True)
+        prepare_split(split)
+        pack_all([split])
+        rebuild_presence_data([split])
+        run_local(split, dev, args.batch_size, args.resume)
+        print(f"STAGE {split}/stack", flush=True)
+        frame = mix_split(split)
+        if split == "test":
+            write_answer(frame)
+            print("wrote answer.csv: 3349 rows")
+        else:
+            print(f"val Macro-F1: {macro_f1(frame):.5f}")
 
 
 if __name__ == "__main__":
